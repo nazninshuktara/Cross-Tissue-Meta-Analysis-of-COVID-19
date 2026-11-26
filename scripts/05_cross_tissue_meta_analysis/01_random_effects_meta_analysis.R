@@ -111,11 +111,12 @@ result_files <- result_files[
 
 message("Expected datasets found: ", length(result_files))
 
-# Validate and import per-dataset effect estimates
+# Define required columns for meta-analysis
 required_columns <- c(
   "gene_id",
   "log2FoldChange",
-  "lfcSE"
+  "lfcSE",
+  "padj"
 )
 
 # Initialize lists for dataset-level results and input quality control
@@ -155,34 +156,70 @@ for (i in seq_along(result_files)) {
     stop("Duplicate gene IDs detected in: ", basename(file))
   }
   
-  # Check numeric effect estimates
-  # Stop if log2 fold changes or standard errors are not numeric
-  if (!is.numeric(result$log2FoldChange) ||
-      !is.numeric(result$lfcSE)) {
+  # Check numeric effect estimates and adjusted p-values
+  numeric_columns <- c(
+    "log2FoldChange",
+    "lfcSE",
+    "padj"
+  )
+  
+  non_numeric <- numeric_columns[
+    !vapply(result[numeric_columns], is.numeric, logical(1))
+  ]
+  
+  if (length(non_numeric) > 0) {
     stop(
-      "log2FoldChange and lfcSE must be numeric in: ",
-      basename(file)
+      "Non-numeric columns in ",
+      basename(file),
+      ": ",
+      paste(non_numeric, collapse = ", ")
     )
   }
   
-  # Retain finite effects and positive standard errors
-  valid <- is.finite(result$log2FoldChange) &
+  # Identify valid effect estimates
+  valid_effect <- is.finite(result$log2FoldChange) &
     is.finite(result$lfcSE) &
     result$lfcSE > 0
   
-  # Record input row counts and valid/invalid estimate counts
+  # Identify invalid non-missing adjusted p-values
+  invalid_padj <- !is.na(result$padj) &
+    (!is.finite(result$padj) |
+       result$padj < 0 |
+       result$padj > 1)
+  
+  if (any(invalid_padj)) {
+    stop("Invalid adjusted p-values in: ", basename(file))
+  }
+  
+  # Record detailed input quality-control statistics
   input_qc[[i]] <- tibble(
     dataset_id = dataset_id,
     input_rows = nrow(result),
-    valid_estimates = sum(valid),
-    invalid_estimates = sum(!valid)
+    unique_gene_ids = n_distinct(result$gene_id),
+    missing_log2FC = sum(is.na(result$log2FoldChange)),
+    nonfinite_log2FC = sum(
+      !is.na(result$log2FoldChange) &
+        !is.finite(result$log2FoldChange)
+    ),
+    missing_lfcSE = sum(is.na(result$lfcSE)),
+    nonfinite_lfcSE = sum(
+      !is.na(result$lfcSE) &
+        !is.finite(result$lfcSE)
+    ),
+    nonpositive_lfcSE = sum(
+      is.finite(result$lfcSE) &
+        result$lfcSE <= 0
+    ),
+    missing_padj = sum(is.na(result$padj)),
+    valid_estimates = sum(valid_effect),
+    invalid_estimates = sum(!valid_effect)
   )
+  
  
-  # Retain required columns and attach the dataset identifier
-  # Exclude non-finite effects and non-positive standard errors 
+  # Retain valid effect estimates for meta-analysis
   result <- result %>%
     transmute(
-      gene_id = as.character(gene_id),
+      gene_id = gene_id,
       log2FoldChange = log2FoldChange,
       lfcSE = lfcSE,
       dataset_id = dataset_id
@@ -193,10 +230,10 @@ for (i in seq_along(result_files)) {
       lfcSE > 0
     )
   
-  # Store the validated estimates under the dataset identifier
+  # Store validated estimates
   dataset_results[[dataset_id]] <- result
   
-  # Report the number of valid estimates retained for this dataset
+  # Report dataset-level QC counts
   message(
     dataset_id,
     ": ",
@@ -207,14 +244,39 @@ for (i in seq_along(result_files)) {
   )
 }
 
-# Combine input quality-control summaries across all datasets
+# Combine input quality-control summaries
 input_qc_table <- bind_rows(input_qc)
 
-# Save the input quality-control summary as a CSV file
+# Save the input quality-control summary
 write_csv(
   input_qc_table,
   file.path(TABLE_DIR, "meta_analysis_input_qc.csv")
 )
+
+
+# Harmonize Ensembl gene IDs
+dataset_results <- lapply(dataset_results, function(data) {
+  data %>%
+    mutate(gene_id = sub("\\.[0-9]+$", "", gene_id))
+})
+
+# Check duplicate gene IDs after harmonization
+gene_id_qc <- bind_rows(dataset_results, .id = "dataset_id") %>%
+  group_by(dataset_id) %>%
+  summarise(
+    total_genes = n(),
+    unique_genes = n_distinct(gene_id),
+    duplicate_genes = sum(duplicated(gene_id)),
+    .groups = "drop"
+  )
+
+# Display gene ID QC
+print(gene_id_qc, n = Inf)
+
+# Stop if duplicate gene IDs are detected
+if (any(gene_id_qc$duplicate_genes > 0)) {
+  stop("Duplicate gene IDs detected after harmonization.")
+}
 
 # Combine validated effect estimates from all discovery datasets
 all_estimates <- bind_rows(dataset_results)
@@ -498,14 +560,14 @@ meta_results_table <- meta_results_table %>%
     meta_significant = padj < FDR_THRESHOLD
   )
 
-# Save retry details 
+# Save retry details
 write_csv(
   retry_results,
   file.path(TABLE_DIR, "meta_analysis_retry_results.csv")
 )
 
-# Save the complete meta-analysis results
-readr::write_csv(
+# Save complete meta-analysis results
+write_csv(
   meta_results_table,
   file.path(TABLE_DIR, "random_effects_meta_analysis.csv")
 )
@@ -515,10 +577,36 @@ meta_significant_genes <- meta_results_table %>%
   filter(meta_significant) %>%
   arrange(padj)
 
-readr::write_csv(
+write_csv(
   meta_significant_genes,
   file.path(TABLE_DIR, "meta_significant_genes.csv")
 )
+
+# Count significant genes
+meta_results_table %>%
+  summarise(
+    tested_genes = n(),
+    significant_genes = sum(meta_significant)
+  )
+
+# Summarize meta-analysis heterogeneity
+meta_results_table %>%
+  summarise(
+    I2_above_50 = sum(I2 > 50, na.rm = TRUE),
+    I2_above_75 = sum(I2 > 75, na.rm = TRUE),
+    significant_Q = sum(Q_p_value < 0.05, na.rm = TRUE),
+    zero_tau2 = sum(tau2 == 0, na.rm = TRUE)
+  )
+
+# Summarize heterogeneity among significant genes
+meta_significant_genes %>%
+  summarise(
+    significant_genes = n(),
+    I2_above_50 = sum(I2 > 50, na.rm = TRUE),
+    I2_above_75 = sum(I2 > 75, na.rm = TRUE),
+    significant_Q = sum(Q_p_value < 0.05, na.rm = TRUE)
+  )
+
 
 # Assess effect-direction concordance across datasets
 # Concordance is the fraction of available estimates matching the pooled
@@ -540,7 +628,7 @@ concordance_results <- all_estimates %>%
   ) %>%
   group_by(gene_id, pooled_log2FC, significant) %>%
   summarise(
-    n_datasets = n(),
+    n_datasets = n_distinct(dataset_id),
     n_concordant = sum(
       sign(log2FoldChange) ==
         sign(pooled_log2FC[1])
@@ -566,6 +654,24 @@ message(
   nrow(concordance_results),
   " genes."
 )
+
+# Summarize effect-direction concordance
+concordance_results %>%
+  filter(significant) %>%
+  summarise(
+    significant_genes = n(),
+    mean_concordance = mean(direction_concordance),
+    median_concordance = median(direction_concordance),
+    concordance_80 = sum(direction_concordance >= 0.80),
+    concordance_100 = sum(direction_concordance == 1)
+  )
+
+# Summarize significant genes by effect direction
+meta_significant_genes %>%
+  summarise(
+    upregulated = sum(pooled_log2FC > 0),
+    downregulated = sum(pooled_log2FC < 0)
+  )
 
 # Create a volcano plot of pooled effects
 volcano_data <- meta_results_table %>%
@@ -887,11 +993,27 @@ top20_significant_gene_table <- table_2_top20 %>%
     table.border.bottom.width = px(2)
   )
 
-# Save the table
+# Save the table as html
 gt::gtsave(
   top20_significant_gene_table,
   file.path(TABLE_DIR, "top20_meta_significant_genes.html")
 )
+
+# Save the table as DOCX
+temp_docx <- tempfile(fileext = ".docx")
+
+gtsave(
+  top20_significant_gene_table,
+  filename = temp_docx
+)
+
+file.copy(
+  temp_docx,
+  file.path(TABLE_DIR, "top20_meta_significant_genes.docx"),
+  overwrite = TRUE
+)
+
+unlink(temp_docx)
 
 # Save the random-effects meta-analysis summary
 analysis_summary <- tibble(
