@@ -15,19 +15,21 @@ suppressPackageStartupMessages({
 PROJECT_ROOT <- "."
 
 # Input directories and files
-# Gene counts
+# QC-filtered gene counts
 COUNT_DIR <- file.path(
   PROJECT_ROOT,
   "outputs",
-  "gene_counts"
+  "gene_counts_qc",
+  "filtered_counts"
 )
 
-# Curated sample-level metadata.
+# QC-passed sample metadata
 METADATA_FILE <- file.path(
   PROJECT_ROOT,
-  "data",
-  "metadata",
-  "metadata_curated_sample.csv"
+  "outputs",
+  "gene_counts_qc",
+  "tables",
+  "metadata_qc_passed.csv"
 )
 
 # Output directory
@@ -58,9 +60,6 @@ DATASETS <- c(
   "GSE182917"
 )
 
-# Samples excluded from the primary analysis after QC
-QC_EXCLUDED_SAMPLES <- c("GSM6896317")
-
 # Read curated sample-level metadata
 metadata <- read_csv(
   METADATA_FILE,
@@ -68,8 +67,7 @@ metadata <- read_csv(
 ) %>%
   dplyr::filter(
     inclusion_status == "included",
-    dataset_id %in% DATASETS,
-    !sample_id %in% QC_EXCLUDED_SAMPLES
+    dataset_id %in% DATASETS
   ) %>%
   dplyr::select(
     dataset_id,
@@ -124,13 +122,11 @@ for (dataset in DATASETS) {
   # Select dataset metadata
   dataset_metadata <- metadata %>%
     filter(
-      dataset_id == dataset
-    )
+      dataset_id == dataset)
 
   # Check disease groups
   group_counts <- table(
-    dataset_metadata$disease_group
-  )
+    dataset_metadata$disease_group)
 
   if (!all(
     c("COVID-19", "Control") %in%
@@ -142,33 +138,22 @@ for (dataset in DATASETS) {
     )
   }
 
-  cat(
-    "COVID-19:",
-    group_counts["COVID-19"],
-    "\n"
-  )
+  cat("COVID-19:", group_counts["COVID-19"], "\n")
 
-  cat(
-    "Control:",
-    group_counts["Control"],
-    "\n"
-  )
+  cat("Control:", group_counts["Control"], "\n")
 
-  # Read gene-count matrix
+  # Read QC-filtered gene-count matrix
   count_file <- file.path(
     COUNT_DIR,
     paste0(
-      "gene_counts_",
+      "filtered_counts_",
       dataset,
       ".csv"
     )
   )
 
   if (!file.exists(count_file)) {
-    stop(
-      "Missing gene-count file: ",
-      count_file
-    )
+    stop("Missing gene-count file: ", count_file)
   }
 
   counts_df <- read_csv(
@@ -179,10 +164,7 @@ for (dataset in DATASETS) {
 
   # Check duplicate genes
   if (anyDuplicated(counts_df$gene_id)) {
-    stop(
-      dataset,
-      ": duplicate gene IDs found."
-    )
+    stop(dataset, ": duplicate gene IDs found.")
   }
 
   # Keep only primary metadata samples
@@ -267,22 +249,7 @@ for (dataset in DATASETS) {
     design = ~ condition
   )
 
-  # Filter low-count genes
-  keep <- rowSums(
-    counts(dds) >= 10
-  ) >= ceiling(
-    0.10 * ncol(dds)
-  )
-
-  dds <- dds[
-    keep,
-    ]
-
-  cat(
-    "Genes after filtering:",
-    nrow(dds),
-    "\n"
-  )
+  cat("Genes after filtering:", nrow(dds), "\n")
 
   # Run DESeq2
   dds <- DESeq(
@@ -366,7 +333,7 @@ for (dataset in DATASETS) {
     n_control = sum(
       condition == "Control"
     ),
-    genes_tested = nrow(result_df),
+    genes_tested = sum(!is.na(result_df$pvalue)),
     significant_genes = sum(
       result_df$significant,
       na.rm = TRUE
@@ -422,9 +389,7 @@ write_csv(
 
 dataset <- "GSE208342"
 
-cat(
-  "\nRunning GSE208342 sensitivity analysis.\n"
-)
+cat("\nRunning GSE208342 sensitivity analysis.\n")
 
 # Select GSE208342 metadata
 sensitivity_metadata <- metadata %>%
@@ -452,10 +417,10 @@ if (!is.numeric(sensitivity_metadata$age)) {
   )
 }
 
-# Read GSE208342 gene-level counts
+# Read QC-filtered GSE208342 gene-level counts
 count_file <- file.path(
   COUNT_DIR,
-  "gene_counts_GSE208342.csv"
+  "filtered_counts_GSE208342.csv"
 )
 
 counts_df <- read_csv(
@@ -556,16 +521,7 @@ dds_sensitivity <- DESeqDataSetFromMatrix(
   design = ~ age_centered + sex + condition
 )
 
-# Filter low-count genes
-keep <- rowSums(
-  counts(dds_sensitivity) >= 10
-) >= ceiling(
-  0.10 * ncol(dds_sensitivity)
-)
-
-dds_sensitivity <- dds_sensitivity[
-  keep,
-]
+cat("GSE208342 sensitivity genes after filtering:", nrow(dds_sensitivity), "\n")
 
 # Run DESeq2
 dds_sensitivity <- DESeq(
@@ -616,9 +572,29 @@ cat(
   sum(
     sensitivity_df$significant,
     na.rm = TRUE
-  ),
+  ), "\n"
+)
+
+# Compare primary and age/sex-adjusted GSE208342 results
+primary_df <- read_csv(
+  file.path(OUTPUT_DIR, "DESeq2_GSE208342_COVID_vs_Control.csv"),
+  show_col_types = FALSE
+)
+comparison <- dplyr::inner_join(
+  dplyr::select(primary_df, gene_id, lfc_primary = log2FoldChange, sig_primary = significant),
+  dplyr::select(sensitivity_df, gene_id, lfc_adjusted = log2FoldChange, sig_adjusted = significant),
+  by = "gene_id"
+)
+
+cat(
+  "GSE208342 log2FC correlation (primary vs adjusted):",
+  round(cor(comparison$lfc_primary, comparison$lfc_adjusted, use = "complete.obs"), 3),
   "\n"
 )
+
+cat("Significant in both:", sum(comparison$sig_primary & comparison$sig_adjusted), "\n")
+cat("Significant in primary only:", sum(comparison$sig_primary & !comparison$sig_adjusted), "\n")
+cat("Significant in adjusted only:", sum(!comparison$sig_primary & comparison$sig_adjusted), "\n")
 
 cat(
   "\nDifferential expression analysis completed successfully.\n"

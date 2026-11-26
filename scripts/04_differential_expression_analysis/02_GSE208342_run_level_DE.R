@@ -9,10 +9,12 @@ suppressPackageStartupMessages({
   library(DESeq2)      # RNA-seq count processing and VST transformation
   library(readr)       # Read and write CSV files
   library(dplyr)       # Data manipulation
+  library(ggplot2)     # Data Visualization
 })
 
 # Define project paths
 PROJECT_ROOT <- "."
+
 DATASET <- "GSE208342"
 
 # Run-level metadata.
@@ -46,8 +48,12 @@ OUTPUT_DIR <- file.path(
   "differential_expression"
 )
 
+# Directory for storing plot
+PLOT_DIR <- file.path(OUTPUT_DIR, "plots")
+
 # Create the output directory if it does not already exist.
 dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(PLOT_DIR, recursive = TRUE, showWarnings = FALSE)
 
 # Read run-level metadata
 metadata <- read_csv(METADATA_FILE, show_col_types = FALSE) %>%
@@ -183,5 +189,85 @@ write_csv(
   summary_df,
   file.path(OUTPUT_DIR, "GSE208342_summary.csv")
 )
-
 print(summary_df)
+
+# Compare run-level and sample-level differential-expression results
+# Read the sample-level differential-expression summary
+collapsed_summary <- read_csv(
+  file.path(
+    OUTPUT_DIR,
+    "DESeq2_summary.csv"
+  ),
+  show_col_types = FALSE
+) %>%
+  filter(
+    dataset_id == "GSE208342"
+  )
+
+# Compare run-level and sample-level analyses
+comparison_df <- tibble(
+  analysis = c(
+    "Run-level",
+    "Sample-level"
+  ),
+  significant_genes = c(
+    sum(result_df$significant, na.rm = TRUE),
+    collapsed_summary$significant_genes[1]
+  )
+)
+
+# Validate comparison values
+if (nrow(collapsed_summary) != 1) {
+  stop(
+    "Expected exactly one GSE208342 row in DESeq2_summary.csv."
+  )
+}
+
+# Visualize the impact of technical-replicate collapsing
+p <- ggplot(
+  comparison_df,
+  aes(
+    x = analysis,
+    y = significant_genes
+  )
+) +
+  geom_col(
+    fill = c("#D55E00", "#0072B2"),
+    width = 0.6
+  ) +
+  geom_text(
+    aes(
+      label = format(
+        significant_genes,
+        big.mark = ","
+      )
+    ),
+    vjust = -0.3,
+    size = 4
+  ) +
+  labs(
+    title = "Effect of technical-replicate collapsing",
+    x = NULL,
+    y = "Significant genes (FDR < 0.05)"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5,
+      size = 10
+    ),
+    axis.text.x = element_text(size = 10)
+  )
+
+ggsave(
+  file.path(
+    PLOT_DIR,
+    "GSE208342_pseudoreplication_comparison.png"
+  ),
+  plot = p,
+  width = 5,
+  height = 4,
+  dpi = 300
+)
+
